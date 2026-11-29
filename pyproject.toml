@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multi-agent-multimachine"
+version = "0.1.0"
+description = "Multi-agent AI orchestrator across multiple machines with leader review gate and failover."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "keelungIT"}]
+keywords = [
+    "multi-agent",
+    "multi-machine",
+    "orchestrator",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "ollama",
+    "ssh",
+    "agent-skills"
+]
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+
+[project.urls]
+Homepage = "https://keelungit.com/ai-multimachine/"
+Repository = "https://github.com/365freegotw-tech/multi-agent-multimachine"
+Issues = "https://github.com/365freegotw-tech/multi-agent-multimachine/issues"
+
+[project.scripts]
+amm = "amm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["amm*"]
