@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
+import platform
 import subprocess
 import sys
 import urllib.error
@@ -95,6 +97,54 @@ class ToolLimitExceededError(RuntimeError):
     """Raised when a worker exceeds the configured max_tool_calls budget."""
 
 
+def _confine_command(workdir: Path, read_dirs: list[Path], write_dirs: list[Path]) -> None:
+    """Apply a Linux Landlock filesystem policy in the child before exec."""
+    if platform.system() != "Linux":
+        raise SandboxViolationError("Command sandbox requires Linux Landlock")
+
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def checked(result: int) -> int:
+        if result < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return result
+
+    abi = checked(libc.syscall(444, 0, 0, 1))
+    if abi < 3:
+        raise SandboxViolationError("Landlock ABI 3 or newer is required")
+
+    access_all = (1 << (15 if abi >= 4 else 14)) - 1
+    access_read = (1 << 0) | (1 << 2) | (1 << 3)
+
+    class Ruleset(ctypes.Structure):
+        _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+    class PathRule(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int)]
+
+    ruleset = Ruleset(access_all)
+    ruleset_fd = checked(libc.syscall(444, ctypes.byref(ruleset), ctypes.sizeof(ruleset), 0))
+    try:
+        paths = [(path, access_all) for path in write_dirs]
+        paths += [(path, access_read) for path in read_dirs]
+        paths += [(Path(path), access_read) for path in ("/usr", "/bin", "/lib", "/lib64", "/etc/alternatives")]
+        paths += [(Path("/etc/ld.so.cache"), 1 << 2), (Path("/dev/null"), (1 << 1) | (1 << 2)), (Path("/dev/urandom"), 1 << 2)]
+        for path, access in paths:
+            if not path.exists():
+                continue
+            path_fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            try:
+                checked(libc.syscall(445, ruleset_fd, 1, ctypes.byref(PathRule(access, path_fd)), 0))
+            finally:
+                os.close(path_fd)
+        checked(libc.prctl(38, 1, 0, 0, 0))  # no_new_privs
+        checked(libc.syscall(446, ruleset_fd, 0))
+    finally:
+        os.close(ruleset_fd)
+
+
 def truncate_output(text: str, max_chars: int) -> tuple[str, bool]:
     """Enforce max_output_chars limit to prevent context window overflow."""
     if max_chars <= 0:
@@ -178,6 +228,8 @@ class BoundedToolExecutor:
                 res = subprocess.run(
                     cmd,
                     cwd=str(self.workdir),
+                    env=self._command_env(),
+                    preexec_fn=lambda: _confine_command(self.workdir, self.read_dirs, self.write_dirs),
                     capture_output=True,
                     text=True,
                     timeout=self.command_timeout,
@@ -192,7 +244,7 @@ class BoundedToolExecutor:
                 }
             except subprocess.TimeoutExpired:
                 return {"returncode": -1, "error": "Command timed out", "timed_out": True}
-            except OSError as exc:
+            except (OSError, subprocess.SubprocessError) as exc:
                 return {"returncode": -1, "error": str(exc)}
 
         if name == "request_clarification":
@@ -210,6 +262,8 @@ class BoundedToolExecutor:
                 res = subprocess.run(
                     cmd,
                     cwd=str(self.workdir),
+                    env=self._command_env(),
+                    preexec_fn=lambda: _confine_command(self.workdir, self.read_dirs, self.write_dirs),
                     capture_output=True,
                     text=True,
                     timeout=self.command_timeout,
@@ -240,6 +294,16 @@ class BoundedToolExecutor:
                     }
                 )
         return {"passed": all_passed, "checks": results}
+
+    def _command_env(self) -> dict[str, str]:
+        return {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(self.workdir),
+            "TMPDIR": str(self.workdir),
+            "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONWARNINGS": "ignore::Warning:apt",
+        }
 
 
 def default_chat_completion_call(

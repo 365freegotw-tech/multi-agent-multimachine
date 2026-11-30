@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections.abc import Callable
@@ -54,6 +55,23 @@ def detect_needs_decision(text: str) -> str | None:
     return None
 
 
+def _local_result_succeeded(run: RunRecord) -> bool:
+    """A finished local worker result takes precedence over words quoted in its log."""
+    if run.host != "local":
+        return False
+    try:
+        content = Path(run.result_file).read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if not content.strip():
+        return False
+    try:
+        result = json.loads(content)
+    except ValueError:
+        return True  # CLI adapters write the final answer only on successful completion.
+    return isinstance(result, dict) and result.get("status") == "self_checked"
+
+
 class StallDetector:
     """Tracks log file size over time using an injectable clock function."""
 
@@ -91,6 +109,11 @@ def wait_for_run(
     while alive_fn(run.host, run.pid):
         sleep_fn(poll_interval)
 
+    if _local_result_succeeded(run):
+        run.status = "completed"
+        store.save_run(run)
+        return run
+
     _, tail_text = log_reader(run.host, run.log_file)
     quota_match = detect_quota_exhausted(tail_text)
     decision_match = detect_needs_decision(tail_text)
@@ -127,39 +150,11 @@ def watch_run(
 
     while True:
         size, tail_text = log_reader(run.host, run.log_file)
-        quota_match = detect_quota_exhausted(tail_text)
-        if quota_match:
-            run.status = "out_of_credits"
-            run.notes = f"Quota exhausted: {quota_match}"
-            store.save_run(run)
-            msg = f"[AMM ALERT] Run {run.run_id} (worker {run.worker}) out of credits: {quota_match}"
-            if notify_cb:
-                notify_cb(msg, run)
-            return run, msg
-
-        decision_match = detect_needs_decision(tail_text)
-        if decision_match:
-            run.status = "needs_decision"
-            run.notes = f"Needs decision: {decision_match}"
-            store.save_run(run)
-            msg = f"[AMM ALERT] Run {run.run_id} (worker {run.worker}) needs decision: {decision_match}"
-            if notify_cb:
-                notify_cb(msg, run)
-            return run, msg
-
-        if detector.observe(size):
-            run.status = "stalled"
-            run.notes = f"Log stalled for >= {stall_minutes} min ({size} bytes)"
-            store.save_run(run)
-            msg = (
-                f"[AMM ALERT] Run {run.run_id} (worker {run.worker}) stalled: "
-                f"log unchanged for {stall_minutes} minutes ({size} bytes)"
-            )
-            if notify_cb:
-                notify_cb(msg, run)
-            return run, msg
-
         if not alive_fn(run.host, run.pid):
+            if _local_result_succeeded(run):
+                run.status = "completed"
+                store.save_run(run)
+                return run, None
             # Re-check tail one final time after process exit
             _, final_tail = log_reader(run.host, run.log_file)
             q_final = detect_quota_exhausted(final_tail)
@@ -186,6 +181,19 @@ def watch_run(
             ensure_result_file(run.host, run.log_file, run.result_file)
             store.save_run(run)
             return run, None
+
+        # CLI workers may echo a failover ticket containing quota/decision words while still running.
+        if detector.observe(size):
+            run.status = "stalled"
+            run.notes = f"Log stalled for >= {stall_minutes} min ({size} bytes)"
+            store.save_run(run)
+            msg = (
+                f"[AMM ALERT] Run {run.run_id} (worker {run.worker}) stalled: "
+                f"log unchanged for {stall_minutes} minutes ({size} bytes)"
+            )
+            if notify_cb:
+                notify_cb(msg, run)
+            return run, msg
 
         sleep_fn(poll_interval)
 
@@ -246,7 +254,7 @@ def create_failover_ticket(
     new_path = build_failover_ticket_path(orig_path, next_worker)
     header = (
         f"# [Failover -r2 Handoff] 接手說明\n\n"
-        f"- 前一任工人：`{prev_worker}`（Run ID: `{prev_run_id}`）因額度用完中斷。\n"
+        f"- 前一任工人：`{prev_worker}`（Run ID: `{prev_run_id}`）因 API 配額限制中斷。\n"
         f"- 接手工人：`{next_worker}`\n"
         f"- 請先檢查工作目錄目前已完成的修改，接續完成以下原始工單內容。\n\n"
         f"---\n\n"

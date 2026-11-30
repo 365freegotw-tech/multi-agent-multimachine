@@ -245,8 +245,9 @@ def dispatch_ticket(
     if not worker.is_remote:
         local_workdir = Path(workdir or worker.workdir or store.root).resolve()
         local_workdir.mkdir(parents=True, exist_ok=True)
-        log_file = str(local_workdir / f"{worker.name.lower()}-{t_path.stem}.log")
-        result_file = str(local_workdir / f"{worker.name.lower()}-{t_path.stem}-last.md")
+        retry_suffix = run_id.removeprefix(f"{t_path.stem}-{worker.name}")
+        log_file = str(local_workdir / f"{worker.name.lower()}-{t_path.stem}{retry_suffix}.log")
+        result_file = str(local_workdir / f"{worker.name.lower()}-{t_path.stem}{retry_suffix}-last.md")
         spec = adapter.build_dispatch_spec(
             worker=worker,
             ticket_path=t_path,

@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -63,6 +64,7 @@ from amm.state import (
     GateBlockedError,
     InvalidTransitionError,
     ReviewPermissionError,
+    RunRecord,
     configure_timezone,
     now_iso,
 )
@@ -286,6 +288,48 @@ class TestFailoverAndQuotaAndStall(unittest.TestCase):
             self.assertIn("C1", content)
             self.assertIn("G", content)
             self.assertIn("# 101 Auth Ticket", content)
+            self.assertIsNone(detect_quota_exhausted(content))
+
+    def test_watch_ignores_quota_words_echoed_while_worker_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = AmmStore(td)
+            run = RunRecord(
+                run_id="handoff-C1", worker="C1", agent="codex", host="local", pid=123,
+                ticket="ticket.md", workdir=td, log_file=str(Path(td) / "run.log"),
+                result_file=str(Path(td) / "result.md"), started_at=now_iso(), started_epoch=0,
+            )
+            store.save_run(run)
+            alive = iter([True, False])
+            logs = iter([(100, "ticket says out of credits"), (200, "completed"), (200, "completed")])
+            watched, alert = watch_run(
+                store, run.run_id, alive_fn=lambda *_: next(alive),
+                log_reader=lambda *_: next(logs), sleep_fn=lambda _: None,
+            )
+            self.assertIsNone(alert)
+            self.assertEqual(watched.status, "completed")
+
+    def test_finished_result_overrides_quoted_quota_log(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = AmmStore(td)
+            result = Path(td) / "result.md"
+            result.write_text("Completed the requested file.\n", encoding="utf-8")
+            run = RunRecord(
+                run_id="handoff-C1", worker="C1", agent="codex", host="local", pid=123,
+                ticket="ticket.md", workdir=td, log_file=str(Path(td) / "run.log"),
+                result_file=str(result), started_at=now_iso(), started_epoch=0,
+            )
+            store.save_run(run)
+            watched, alert = watch_run(
+                store, run.run_id, alive_fn=lambda *_: False,
+                log_reader=lambda *_: (100, "HTTP 429: out of credits"),
+            )
+            self.assertIsNone(alert)
+            self.assertEqual(watched.status, "completed")
+            waited = wait_for_run(
+                store, run.run_id, alive_fn=lambda *_: False,
+                log_reader=lambda *_: (100, "HTTP 429: out of credits"),
+            )
+            self.assertEqual(waited.status, "completed")
 
     def test_quota_and_decision_detection(self) -> None:
         self.assertIsNotNone(detect_quota_exhausted("Error: You are out of credits for this billing period."))
@@ -524,8 +568,55 @@ class TestAdaptersAndOpenAIWorker(unittest.TestCase):
             task_after = store.load_task("task-local-1")
             self.assertEqual(task_after.status, "self_checked")
 
+    def test_openai_command_sandbox_blocks_parent_directory(self) -> None:
+        if sys.platform != "linux":
+            self.skipTest("Landlock command sandbox is Linux-only")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            executor = BoundedToolExecutor(root / "work")
+            inside = executor.execute_tool("run_command", {
+                "command": ["python3", "-c", "from pathlib import Path; Path('ok.txt').write_text('ok')"]
+            })
+            self.assertEqual(inside["returncode"], 0, inside)
+            self.assertEqual((root / "work" / "ok.txt").read_text(), "ok")
+
+            outside = executor.execute_tool("run_command", {
+                "command": ["python3", "-c", "from pathlib import Path; Path('../escape.txt').write_text('bad')"]
+            })
+            self.assertNotEqual(outside["returncode"], 0, outside)
+            self.assertFalse((root / "escape.txt").exists())
+
+            check = executor.run_self_check_commands([
+                ["python3", "-c", "from pathlib import Path; Path('../escape2.txt').write_text('bad')"]
+            ])
+            self.assertFalse(check["passed"])
+            self.assertFalse((root / "escape2.txt").exists())
+
 
 class TestIntegrationLocalAndSSH(unittest.TestCase):
+    def test_retry_has_separate_local_log_and_result(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worker = root / "worker.sh"
+            worker.write_text("#!/bin/sh\necho done\n", encoding="utf-8")
+            worker.chmod(worker.stat().st_mode | stat.S_IEXEC)
+            cfg = parse_config({
+                "leader": {"name": "lead", "agent": "codex"},
+                "workers": [{"name": "C1", "agent": "codex", "host": "local", "command": str(worker)}],
+                "failover": ["C1"],
+            })
+            store = AmmStore(root)
+            ticket = root / "retry.md"
+            ticket.write_text("retry", encoding="utf-8")
+            first = dispatch_ticket(cfg, store, ticket, "C1")
+            wait_for_run(store, first.run_id, poll_interval=0.01)
+            second = dispatch_ticket(cfg, store, ticket, "C1")
+            wait_for_run(store, second.run_id, poll_interval=0.01)
+            self.assertNotEqual(first.log_file, second.log_file)
+            self.assertNotEqual(first.result_file, second.result_file)
+            self.assertTrue(Path(first.result_file).exists())
+            self.assertTrue(Path(second.result_file).exists())
+
     def test_init_all_four_leaders(self) -> None:
         expected_entries: dict[str, list[str]] = {
             "claude": ["skills/ai-multimachine/SKILL.md"],
