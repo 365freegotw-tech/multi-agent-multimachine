@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from amm import __version__
 from amm.adapters import PingResult, get_adapter
 from amm.config import DEFAULT_AMM_YAML, AmmConfig, ConfigError, load_config
 from amm.monitor import (
@@ -382,6 +383,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="amm.yaml",
         help="Path to amm.yaml configuration file (default: amm.yaml)",
     )
+    parser.add_argument("--version", action="version", version=f"amm {__version__}")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     # 1. amm init

@@ -149,7 +149,7 @@ def watch_run(
     detector = StallDetector(stall_minutes=stall_minutes, clock_fn=clock_fn)
 
     while True:
-        size, tail_text = log_reader(run.host, run.log_file)
+        size, _ = log_reader(run.host, run.log_file)
         if not alive_fn(run.host, run.pid):
             if _local_result_succeeded(run):
                 run.status = "completed"

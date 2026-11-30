@@ -1,51 +1,68 @@
 # AI Multimachine (`amm`)
 
-**跨多台主機的 AI 總指揮：一個 leader，多個不同 AI 工人，任務互相支援**
+**一個 AI 不夠用？讓多個 AI 分工，你只收一次成果。**
 
-[English README](README.en.md) | [總指揮規範 (LEADER.md)](docs/LEADER.md) | [工人規範 (WORKER.md)](docs/WORKER.md) | [工單範本 (TICKET-TEMPLATE.md)](docs/TICKET-TEMPLATE.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml) [![Release](https://img.shields.io/github/v/release/365freegotw-tech/multi-agent-multimachine)](https://github.com/365freegotw-tech/multi-agent-multimachine/releases/latest) [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-555.svg)](#手動安裝)
 
-AI Multimachine（`amm`）是一套以 Python 核心打造的跨平台、跨主機多 AI 協作與派工工具。你可以讓任一主力 AI（Claude Code、Codex、Gemini CLI、Grok Build）擔任**總指揮（Leader）**，透過本機背景程序或 OpenSSH 調度多台不同主機上的 AI **工人（Worker）**，並內建**本機模型審查閘門（Review Gate）**、**額度耗盡自動改派（`-r2` Failover）**與**停滯警報（Stall Alert）**。
+[English](README.en.md) · [官網](https://keelungit.com/ai-multimachine/) · [回報問題](https://github.com/365freegotw-tech/multi-agent-multimachine/issues)
 
----
+你是 **Boss（主人）**：只要對 **AI leader** 交代一次，它就能把工作分給各台電腦上的**常駐 AI 助手（AI agent）**，實際檢查後再向你交件。常駐 AI 助手可以是 Claude、Codex、Gemini，也可以是裝在自己電腦上的**地端開源 AI**。一台電腦就能開始，有多台電腦時再用 SSH 分工。
 
-## 與一般 Multi-Agent 工具的差異
+## 為什麼要用它
 
-| 關鍵能力 | 一般 Multi-Agent 工具 | AI Multimachine (`amm`) |
-| :--- | :--- | :--- |
-| **跨多台主機（Multi-Machine）** | 多半僅限單機內部程序或單一雲端沙箱 | 原生支援 `local` 與 `ssh://<host>`，可從 Windows 桌機調度多台 Linux 伺服器與 GPU 工作站 |
-| **總指揮驗收閘門（Leader Review Gate）** | 子代理人跑完即視為完成，錯誤易向下游疊加 | 工人不可自己核准自己；本機模型自檢（`self_checked`）後佇列自動鎖定，須經 Leader 實測並執行 `amm review --approve` 才放行下一張 |
-| **額度耗盡改派（Quota Failover）** | 單一模型額度用完或 429 即整條流程中斷 | 自動偵測 `out of credits` / `429`，以 `amm failover` 產生 `<ticket>-r2-<worker>.md` 交由下一順位 AI 工人無縫接續 |
-| **停滯警報（Stall Alert）** | 背景空等，遇到互動提示或網路卡死時毫無知覺 | `amm watch` 持續監看 log 增長與「待決定／待授權」關鍵字，停滯逾時立即透過 Telegram 或 Webhook 發送通知 |
-| **正式站修改規則（Production Safety）** | 缺乏部署環境規範，容易直接熱改正式站造成跑版 | 制度化強制「先改部署來源、備份放網站外、CSS/JS 更新 `?v=`、具備一鍵回復」與使用者視角驗收 |
-| **結構化工單存檔（Ticket Archiving）** | 對話結束即散失於上下文視窗中 | 每張任務與驗收紀錄皆存檔於 `tickets/` 與 `.amm/`，PID 精確追蹤（禁用 `pgrep -f` 死迴圈），斷線重連不丟失 |
+| 以前 | 現在 |
+| --- | --- |
+| 幾件事輪流交給同一個 AI，逐件等。 | 互不影響的工作分給不同常駐 AI 助手，同時進行。 |
+| 一個 AI 的量用完，要等或換視窗重講。 | AI leader 依設定換另一位接手，保留原工作說明；接手前仍需確認已有檔案可取得。 |
+| 在多個 AI 視窗轉貼需求、追進度、自己逐份檢查。 | 只交代 AI leader 一次；它實際檢查、不合格先退回，再彙整成果。 |
+| 自己調配各家 AI 的可用量，簡單工作也消耗雲端額度。 | AI leader 分配合適的常駐 AI 助手；簡單工作可交給地端開源 AI。 |
+| 切到另一台電腦、搬檔案、找工具。 | 讓有資源的機器直接做事；全程用本機 AI 處理時，資料可留在自己的機器。 |
 
----
+以下「同一工具多分身」指同一帳號、同一台電腦的情境；各工具能力可能不同。
 
-## 支援的 AI 代理人與模型
+| 比較項目 | 只用一個 AI | 同一工具多分身 | AI Multimachine |
+| --- | --- | --- | --- |
+| 可用量 | 一個帳號的可用量 | 共用同一帳號的可用量 | 各常駐 AI 助手可用自己的帳號與可用量 |
+| 跨機器 | 在目前視窗操作 | 在同一台電腦運作 | 可分到已設定的多台電腦 |
+| 混用不同 AI | 只用目前選的 AI | 依工具提供的選項 | 可混搭不同廠牌與地端開源 AI |
+| 用量耗盡 | 自己等待或換 AI | 共用帳號者可能一起受影響 | AI leader 依設定選下一位，保留工作說明 |
+| 完成檢查 | 由你檢查 | 依工具安排，最後由你確認 | AI leader 實際檢查後回報 Boss |
 
-規則只寫一次（[docs/LEADER.md](docs/LEADER.md) 與 [docs/WORKER.md](docs/WORKER.md)），Leader 與 Worker 可自由替換混搭；其他未列出的 CLI 工具亦可在 `amm.yaml` 用兩行 `command` / `args` 設定加入。
+## 運作方式
 
-| AI 代理人／模型／平台流程 | 可擔任角色／範圍 | Leader 入口檔 | 內建 Adapter | 支援狀態 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Claude Code** | Leader / Worker | `skills/ai-multimachine/SKILL.md` | `claude` | 已實測（冒煙） |
-| **Codex CLI** | Leader / Worker | `skills/ai-multimachine/SKILL.md` + `AGENTS.md` | `codex` | 已實測（冒煙） |
-| **Gemini CLI / Antigravity** | Leader / Worker | `GEMINI.md` | `gemini` | 已實測（冒煙） |
-| **Grok Build / OpenCode** | Leader / Worker | `AGENTS.md` | `grok` | 未實測，歡迎回報 |
-| **OpenAI 相容介面**（Ollama、vLLM、llama.cpp、xAI API） | Worker（含沙箱與審查閘門） | — | `openai-compatible` | 待驗證 |
-| **Linux 本機與 SSH 遠端流程** | `local` / `ssh://<host>` 派工、監看與 Failover | — | — | 已實測（冒煙） |
-| **Windows 本機流程** | `local` 背景程序派工、監看與狀態追蹤 | — | — | 已實測（冒煙） |
+```mermaid
+flowchart TD
+    B["Boss（主人）<br/>交代目標、看最後成果"] --> L["AI leader<br/>規劃、分配、實際檢查"]
+    L --> A["常駐 AI 助手 A<br/>自己的電腦"]
+    L --> C["常駐 AI 助手 B<br/>網站主機"]
+    L --> D["常駐 AI 助手 C<br/>運算工作站"]
+    A --> L
+    C --> L
+    D --> L
+    L --> B
+```
 
----
+### 一天的實際樣子
 
-## 快速開始（Quick Start）
+早上，Boss 一次交代修程式、改網頁、整理資料三件互不影響的事。AI leader 寫下工作清單，分給不同機器上的常駐 AI 助手。途中一位的用量耗盡，AI leader 依規則改派；接手者先看原說明與可取得的成果。每位交件後，AI leader 實際檢查，不合格先退回，最後一次向 Boss 回報成果與未解事項。
 
-`amm` 僅使用 Python 3.10+ 標準函式庫即可運作（選配 `PyYAML`），在 Windows、Linux 與 macOS 皆是一等公民。
+## 安裝
 
-### 1. 安裝
+### 交給你的 AI 安裝
 
-#### Windows（PowerShell + OpenSSH）
+把這段話貼給能操作電腦的 Claude、Codex 或 Gemini：
 
-確認 Windows 已啟用內建 OpenSSH Client（可在 PowerShell 執行 `ssh -V` 檢查）：
+```text
+請到 https://github.com/365freegotw-tech/multi-agent-multimachine 照 README 安裝 AI Multimachine，並設定你自己當 AI leader。請確認各台機器、AI 帳號、接手順序和連線，試跑後回報結果；跨機接手前先確認下一位能取得已有檔案。
+```
+
+工具不會自動搬檔案，也不會增加帳號原有的可用量或訂閱權益。地端開源 AI 需自備電腦與用電；若要交給雲端 AI 檢查資料，請先決定可分享的範圍。
+
+### 手動安裝
+
+準備 Git、Python 3.10+ 與要使用的 AI CLI。核心使用 Python 標準函式庫；PyYAML 為選配。Windows 跨機使用前，先以 `ssh -V` 確認 OpenSSH Client 可用。
+
+**Windows（PowerShell）**
 
 ```powershell
 git clone https://github.com/365freegotw-tech/multi-agent-multimachine.git
@@ -55,7 +72,7 @@ python -m venv .venv
 pip install -e .
 ```
 
-#### Linux ／ macOS
+**Linux／macOS**
 
 ```bash
 git clone https://github.com/365freegotw-tech/multi-agent-multimachine.git
@@ -65,84 +82,64 @@ source .venv/bin/activate
 pip install -e .
 ```
 
-### 2. 主打範例：Windows 桌機當 Leader，加一台 Linux 主機當工人
+在要分工的專案目錄初始化 AI leader；`claude` 可換成 `codex`、`gemini` 或 `grok`：
 
-假設你在 **Windows 桌機**使用 Claude Code（或 Codex / Gemini CLI）擔任總指揮，並透過 SSH 調度區域網路或遠端的 **Linux 主機**（例如在 `~/.ssh/config` 設定好免密金鑰登入的 `Host linux-worker` 與 `Host gpu-box`）：
-
-**步驟一：在 Windows 專案目錄初始化 Leader 入口檔與設定**
-
-```powershell
+```bash
 amm init --leader claude
-# 若用 Codex 當總指揮：amm init --leader codex
-# 若用 Gemini 當總指揮：amm init --leader gemini
-# 若用 Grok 當總指揮：  amm init --leader grok
 ```
 
-**步驟二：編輯 `amm.yaml` 配置本機與遠端 Linux 工人**
+接著編輯產生的 `amm.yaml`。以下主機別名與目錄只是範例；SSH 遠端先設定金鑰認證，並確認接手者能取得工作檔案。
 
 ```yaml
 leader: {name: lead, agent: claude}
 workers:
   - {name: C1, agent: codex, host: local}
-  - {name: C2, agent: codex, host: "ssh://linux-worker", workdir: "/srv/work/project"}
-  - {name: G,  agent: gemini, host: "ssh://linux-worker", workdir: "/srv/work/project"}
-  - {name: S,  agent: openai-compatible, host: "ssh://gpu-box", base_url: "http://127.0.0.1:11434/v1", model: "qwen3"}
-failover: [C1, C2, G, S]
-notify: {telegram: {token_env: AMM_TG_TOKEN, chat_env: AMM_TG_CHAT}}
+  - {name: C2, agent: codex, host: "ssh://example-host", workdir: "/workspace/project"}
+  - {name: S, agent: openai-compatible, host: local, workdir: "/workspace/local-ai", base_url: "http://localhost:8080/v1", model: "your-model"}
+failover: [C1, C2, S]
 ```
 
-**步驟三：派單前先 Ping 所有工人、派發工單並監看**
-
-```powershell
-# 1. 派單前先實測所有工人可用性與額度（不憑記憶猜測）
+```bash
 amm ping
-
-# 2. 依 docs/TICKET-TEMPLATE.md 建立工單後，跨機派給 Linux 主機上的 C2
-amm dispatch tickets/001-build-api.md --to C2
-
-# 3. 監看執行狀態（超過 20 分鐘無新 log、額度用完或出現「待決定／待授權」即發送通知）
-amm watch 001-build-api-C2 --stall-min 20
-
-# 4. 或以確切 PID 等待完成（絕不使用 pgrep -f 迴圈）
-amm wait 001-build-api-C2
-
-# 5. 若 C2 額度用完，一鍵產生 001-build-api-r2-G.md 並改派給下一順位工人 G
-amm failover 001-build-api-C2
 ```
 
-**步驟四：本機模型工人（`S`）的總指揮審查閘門**
+`amm ping` 會實際探測可用性。確認後，依[工單範本](docs/TICKET-TEMPLATE.md)建立工作，再用 `amm dispatch tickets/example.md --to C1` 派發。`amm watch <run-id> --stall-min 20` 偵測停滯、用量耗盡與待決定訊息並通知；監看程式**不會直接改派**。AI leader 確認後執行 `amm failover <run-id>`，產生接續工單並派給下一位。通知管道與進階設定請見 [AI leader 規範](docs/LEADER.md)。
 
-```powershell
-# 派發小工單給本機模型工人 S（佇列同時只允許一張，完成自檢後狀態為 self_checked）
-amm dispatch tickets/002-unit-test.json --to S --task-id 002-unit-test
-amm wait 002-unit-test-S
+## 支援的 AI
 
-# Leader 親自實測後核准（或 --reject 退回 / --cancel 暫停），解鎖下一張工單
-amm review 002-unit-test --approve --notes "親自執行 pytest 通過，輸出符合規格"
-```
+| AI 種類 | 可負責什麼 | 目前狀態 |
+| --- | --- | --- |
+| Claude Code | AI leader／常駐 AI 助手 | 基本流程已測通 |
+| Codex | AI leader／常駐 AI 助手 | 基本流程已測通 |
+| Gemini／Antigravity | AI leader／常駐 AI 助手 | 基本流程已測通 |
+| Grok Build／OpenCode | AI leader／常駐 AI 助手 | 尚未實測，歡迎回報 |
+| 地端開源 AI（OpenAI 相容 API，例如 llama.cpp） | 常駐 AI 助手；先自行檢查，再由 AI leader 檢查 | 已實測（Linux 本機） |
+| Windows 與遠端主機上的地端 AI | 常駐 AI 助手 | 歡迎回報 |
 
----
+## 安全設計
 
-## 安全說明（Security）
+- 常駐 AI 助手不能自己核准自己。地端開源 AI 自檢通過後停在 `self_checked`，由 AI leader 實測並執行 `amm review <task-id> --approve --notes "實測結果"` 才能放行下一件工作。
+- 地端開源 AI 的檔案工具預設只能在指定的 `workdir` 讀寫。`run_command` 與自檢命令也受 Linux Landlock 限制，不能寫到指定目錄外；Landlock 不可用時拒絕執行命令。目前這種命令隔離需要 Linux。
+- 設定檔中的憑證須用環境變數；SSH 遠端派工使用金鑰認證與 `BatchMode=yes`。安全問題請依 [SECURITY.md](SECURITY.md) 私密回報。
 
-- **敏感 Token 一律使用環境變數**：`amm.yaml` 嚴禁硬編碼任何 API Key 或 Telegram Bot Token（若在設定檔寫入明文 `token`，設定驗證器會直接拒絕載入）。請透過環境變數設定，例如：
-  - `AMM_TG_TOKEN` / `AMM_TG_CHAT`（Telegram 通知）
-  - `OPENAI_API_KEY` / `XAI_API_KEY`（OpenAI 相容或 xAI API）
-- **SSH 連線一律使用金鑰認證**：遠端派工預設啟用 `BatchMode=yes`，請在 `~/.ssh/config` 設定好 SSH Key 與主機別名，勿在工單或設定檔中寫入密碼與內網敏感資訊。
-- **本機模型沙箱隔離**：`openai-compatible` 工人預設限制在指定的 `workdir` 內讀寫並限制最大工具呼叫次數（`max_tool_calls`）與輸出長度（`max_output_chars`）。
-- 若發現安全性漏洞，請參閱 [SECURITY.md](SECURITY.md) 透過 GitHub Security Advisories 私密回報。
+## 常見問題
 
----
+**已經有 AI 聊天機器人，為什麼還要裝？** 只有一件事要問時，原本的聊天工具就方便。有多件工作、多個 AI 帳號或多台電腦時，AI leader 可分派、檢查後統一回報。
 
-## 問題回報與參與貢獻（Issues & Contributing）
+**Boss、AI leader、常駐 AI 助手各做什麼？** Boss 交代目標並確認最後成果；AI leader 規劃、分配、實際檢查；常駐 AI 助手執行、自檢並交件。
 
-- **回報問題（Bug Report）**：若遇到任何跨平台、SSH 或各家 AI CLI 相容問題，請至 GitHub Issues 建立回報（請依 [Bug Report 範本](.github/ISSUE_TEMPLATE/bug_report.md) 附上作業系統、Leader 與工人種類、`amm` 版本及 log 片段）。
-- **參與開發（Contributing）**：歡迎提交 Pull Request 新增更多 AI Adapter 或改善跨平台體驗！提交前請先閱讀 [CONTRIBUTING.md](CONTRIBUTING.md)，並確認通過 `pytest`、`ruff check` 與 `python3 scripts/privacy_scan.py`。
+**地端開源 AI 可以加入嗎？** 可以。它適合規格清楚的工作；自檢後仍要由 AI leader 實際檢查。全程在自己的機器上處理時，資料可留在本機。
 
----
+**一個 AI 的量用完會怎樣？** `amm watch` 可偵測並通知；AI leader 依設定執行改派。原工作說明會保留，已有檔案須事先安排讓接手者取得。
 
-## 作者與授權（Author & License）
+**要幾台電腦？AI leader 一定用 Claude 嗎？** 一台就能開始；AI leader 可用 Claude、Codex 或 Gemini。Grok 尚未實測。
 
-- **作者（Author）**：**keelungIT**
-- **官方網站**：[https://keelungit.com/ai-multimachine/](https://keelungit.com/ai-multimachine/)
-- **授權條款（License）**：[MIT License](LICENSE)
+**免費嗎？** AI Multimachine 以 MIT 授權免費開源。雲端 AI 的訂閱或使用費另計；地端開源 AI 仍需電腦與用電。
+
+## 貢獻與回報問題
+
+遇到問題請開 [GitHub Issue](https://github.com/365freegotw-tech/multi-agent-multimachine/issues)，附作業系統、AI leader 與常駐 AI 助手種類、`amm --version` 及相關錯誤訊息。歡迎改善文件或提交 Pull Request；先看 [CONTRIBUTING.md](CONTRIBUTING.md)，並執行 `pytest`、`ruff check`、`python3 scripts/privacy_scan.py`。
+
+## License
+
+由 [keelungIT](https://keelungit.com/ai-multimachine/) 以 [MIT License](LICENSE) 公開。版本紀錄見 [CHANGELOG.md](CHANGELOG.md)。
