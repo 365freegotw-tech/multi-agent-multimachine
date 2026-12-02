@@ -105,6 +105,28 @@ amm ping
 
 `amm ping` 會實際探測可用性。確認後，依[工單範本](docs/TICKET-TEMPLATE.md)建立工作，再用 `amm dispatch tickets/example.md --to C1` 派發。`amm watch <run-id> --stall-min 20` 偵測停滯、用量耗盡與待決定訊息並通知；監看程式**不會直接改派**。AI leader 確認後執行 `amm failover <run-id>`，產生接續工單並派給下一位。通知管道與進階設定請見 [AI leader 規範](docs/LEADER.md)。
 
+### 連接 OpenAI 相容遠端端點
+
+`agent: openai-compatible` 除了本機推論服務，也可連接需要 Bearer 金鑰驗證的遠端 OpenAI 相容端點。金鑰必須放在環境變數，在 `amm.yaml` 中只填變數名稱 `api_key_env`（設定檔內禁止直接寫入明文 `api_key` 或 `token`）：
+
+```yaml
+leader: {name: lead, agent: claude}
+workers:
+  - {name: remote, agent: openai-compatible, host: local, base_url: "https://api.example.com/v1", model: "your-model", api_key_env: "AMM_OPENAI_API_KEY"}
+failover: []
+```
+
+在執行 `amm` 前設定環境變數（Linux／macOS 用 `export AMM_OPENAI_API_KEY="<你的金鑰>"`，Windows PowerShell 用 `$env:AMM_OPENAI_API_KEY = "<你的金鑰>"`），接著測試與派工：
+
+```bash
+amm ping remote
+amm dispatch tickets/example.md --to remote --task-id t1 --task-type summarize
+```
+
+- `amm ping` 與 `amm dispatch` 會自動帶上 `Authorization: Bearer <環境變數值>` 標頭。
+- 派工可用 `--task-type`（或在 JSON／Markdown 工單填 `task_type`）傳遞 `X-Task-Type` 標頭，方便遠端閘道統計任務分類；`amm ping` 固定送出 `X-Task-Type: other`。
+- `openai-compatible` 呼叫 `/chat/completions` 時使用 SSE 串流（`stream: true`）接收並組裝結果，也相容一般 JSON 回應；純文字任務可在 JSON 工單加上 `"tools": false` 以省略工具定義。
+
 ## 支援的 AI
 
 | AI 種類 | 可負責什麼 | 目前狀態 |
@@ -113,7 +135,7 @@ amm ping
 | Codex | AI leader／常駐 AI 助手 | 基本流程已測通 |
 | Gemini／Antigravity | AI leader／常駐 AI 助手 | 基本流程已測通 |
 | Grok Build／OpenCode | AI leader／常駐 AI 助手 | 尚未實測，歡迎回報 |
-| 地端開源 AI（OpenAI 相容 API，例如 llama.cpp） | 常駐 AI 助手；先自行檢查，再由 AI leader 檢查 | 已實測（Linux 本機） |
+| 地端開源 AI 與遠端端點（OpenAI 相容 API，例如 llama.cpp、Bearer 驗證端點） | 常駐 AI 助手；先自行檢查，再由 AI leader 檢查 | 已實測（Linux） |
 | Windows 與遠端主機上的地端 AI | 常駐 AI 助手 | 歡迎回報 |
 
 ## 安全設計

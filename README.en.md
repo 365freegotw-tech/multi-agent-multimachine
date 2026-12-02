@@ -105,6 +105,28 @@ amm ping
 
 `amm ping` probes actual availability. Then create a job using the [ticket template](docs/TICKET-TEMPLATE.md) and run `amm dispatch tickets/example.md --to C1`. `amm watch <run-id> --stall-min 20` detects stalls, exhausted quota, and requests for decisions and sends notifications; the monitor **does not perform the handoff itself**. After checking, the AI leader runs `amm failover <run-id>` to create a continuation ticket and dispatch it to the next agent. See the [AI leader guide](docs/LEADER.en.md) for notification channels and advanced settings.
 
+### Connecting to a remote OpenAI-compatible endpoint
+
+An `agent: openai-compatible` worker can connect to either a local server or a remote OpenAI-compatible endpoint that requires Bearer authentication. Store the API key in an environment variable and reference only the variable name via `api_key_env` in `amm.yaml` (plaintext `api_key` and `token` fields are rejected):
+
+```yaml
+leader: {name: lead, agent: claude}
+workers:
+  - {name: remote, agent: openai-compatible, host: local, base_url: "https://api.example.com/v1", model: "your-model", api_key_env: "AMM_OPENAI_API_KEY"}
+failover: []
+```
+
+Export the key before running `amm` (`export AMM_OPENAI_API_KEY="<your-key>"` on Linux/macOS, or `$env:AMM_OPENAI_API_KEY = "<your-key>"` in Windows PowerShell), then probe and dispatch:
+
+```bash
+amm ping remote
+amm dispatch tickets/example.md --to remote --task-id t1 --task-type summarize
+```
+
+- Both `amm ping` and `amm dispatch` send `Authorization: Bearer <value-from-env>`.
+- Pass `--task-type` on `amm dispatch` (or set `task_type` in a JSON/Markdown ticket) to send the `X-Task-Type` header for gateway categorization; `amm ping` sends `X-Task-Type: other`.
+- `/chat/completions` requests stream responses via SSE (`stream: true`) and assemble chunks automatically, while remaining compatible with standard JSON responses. Plain-text JSON tickets can set `"tools": false` to omit tool schemas.
+
 ## Supported AIs
 
 | AI | Role | Current status |
@@ -113,7 +135,7 @@ amm ping
 | Codex | AI leader / resident AI agent | Basic flow tested |
 | Gemini / Antigravity | AI leader / resident AI agent | Basic flow tested |
 | Grok Build / OpenCode | AI leader / resident AI agent | Not yet tested; reports welcome |
-| Local open-source AI (OpenAI-compatible API, such as llama.cpp) | Resident AI agent; self-check, then AI leader review | Tested on local Linux |
+| Local open-source AI or remote endpoint (OpenAI-compatible API, e.g. llama.cpp or Bearer-authenticated gateway) | Resident AI agent; self-check, then AI leader review | Tested on Linux |
 | Local AI on Windows or remote machines | Resident AI agent | Reports welcome |
 
 ## Security
