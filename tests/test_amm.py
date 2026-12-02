@@ -913,7 +913,7 @@ failover: []
             self.assertEqual(missing_res.status, "錯誤")
             self.assertIn("DEMO_TRIAL_KEY", missing_res.detail)
 
-        # Present env var sends Authorization Bearer and X-Task-Type: ping
+        # Present env var sends Authorization Bearer and X-Task-Type: other
         captured_headers: dict[str, str] = {}
 
         class _FakeResp:
@@ -939,7 +939,7 @@ failover: []
             ok_res = adapter.ping(worker)
             self.assertEqual(ok_res.status, "OK")
             self.assertEqual(captured_headers.get("authorization"), "Bearer demo-bearer-token")
-            self.assertEqual(captured_headers.get("x-task-type"), "ping")
+            self.assertEqual(captured_headers.get("x-task-type"), "other")
 
             # Also verify default_chat_completion_call sends Bearer and X-Task-Type
             resp = default_chat_completion_call(

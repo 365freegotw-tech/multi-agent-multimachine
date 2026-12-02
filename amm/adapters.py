@@ -448,7 +448,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
                 auth_clause = f'-H "Authorization: Bearer ${{{worker.api_key_env}}}" '
             remote_cmd = (
                 f"curl -sS -m {int(timeout)} -H 'Content-Type: application/json' "
-                f"-H 'X-Task-Type: ping' {auth_clause}"
+                f"-H 'X-Task-Type: other' {auth_clause}"
                 f"-d {shlex.quote(body_json)} {shlex.quote(endpoint)}"
             )
             try:
@@ -475,7 +475,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "ai-multimachine/0.1",
-            "X-Task-Type": "ping",
+            "X-Task-Type": "other",
         }
         try:
             token = resolve_api_key(api_key_env=worker.api_key_env)
