@@ -306,21 +306,105 @@ class BoundedToolExecutor:
         }
 
 
+def resolve_api_key(
+    api_key: str | None = None,
+    api_key_env: str | None = None,
+) -> str | None:
+    """Resolve Bearer token from explicit value or environment variables without reading files."""
+    if api_key:
+        return api_key
+    if api_key_env:
+        val = os.environ.get(api_key_env, "").strip()
+        if not val:
+            raise ValueError(f"Missing required API key environment variable: {api_key_env}")
+        return val
+    return (os.environ.get("AMM_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip() or None
+
+
+def sanitize_task_type(task_type: str | None) -> str | None:
+    """Normalize optional X-Task-Type header value into a single safe line."""
+    if not task_type:
+        return None
+    cleaned = " ".join(str(task_type).replace("\r", " ").replace("\n", " ").split()).strip()
+    return cleaned[:64] if cleaned else None
+
+
+def _assemble_sse_chat_completion(lines: list[str]) -> dict[str, Any]:
+    """Assemble OpenAI-compatible SSE stream lines into a standard chat.completion dict."""
+    role = "assistant"
+    content_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    usage: dict[str, Any] | None = None
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        if delta.get("role"):
+            role = str(delta["role"])
+        if delta.get("content"):
+            content_parts.append(str(delta["content"]))
+        for tc_delta in delta.get("tool_calls") or []:
+            idx = int(tc_delta.get("index", 0))
+            entry = tool_calls_by_idx.setdefault(
+                idx,
+                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if tc_delta.get("id"):
+                entry["id"] = str(tc_delta["id"])
+            if tc_delta.get("type"):
+                entry["type"] = str(tc_delta["type"])
+            fn_delta = tc_delta.get("function") or {}
+            if fn_delta.get("name"):
+                entry["function"]["name"] += str(fn_delta["name"])
+            if fn_delta.get("arguments"):
+                entry["function"]["arguments"] += str(fn_delta["arguments"])
+
+    msg: dict[str, Any] = {"role": role, "content": "".join(content_parts)}
+    if tool_calls_by_idx:
+        msg["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+    result: dict[str, Any] = {"choices": [{"message": msg}]}
+    if usage is not None:
+        result["usage"] = usage
+    return result
+
+
 def default_chat_completion_call(
     base_url: str,
     payload: dict[str, Any],
     api_key: str | None = None,
+    api_key_env: str | None = None,
+    task_type: str | None = None,
     timeout: int = 120,
 ) -> dict[str, Any]:
-    """POST to {base_url}/chat/completions using standard library urllib."""
+    """POST to {base_url}/chat/completions using standard library urllib (supports JSON and SSE)."""
     endpoint = base_url.rstrip("/")
     if not endpoint.endswith("/chat/completions"):
         endpoint = f"{endpoint}/chat/completions"
 
-    headers = {"Content-Type": "application/json"}
-    token = api_key or os.environ.get("AMM_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "ai-multimachine/0.1",
+    }
+    token = resolve_api_key(api_key=api_key, api_key_env=api_key_env)
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    clean_task_type = sanitize_task_type(task_type)
+    if clean_task_type:
+        headers["X-Task-Type"] = clean_task_type
 
     req = urllib.request.Request(
         endpoint,
@@ -328,8 +412,20 @@ def default_chat_completion_call(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            content_type = ""
+            if hasattr(resp, "headers") and resp.headers is not None:
+                content_type = str(resp.headers.get("Content-Type", "")).lower()
+            raw_text = resp.read().decode("utf-8", errors="replace")
+            if "text/event-stream" in content_type or (
+                payload.get("stream") is True and raw_text.lstrip().startswith("data:")
+            ):
+                return _assemble_sse_chat_completion(raw_text.splitlines())
+            return json.loads(raw_text)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        raise RuntimeError(f"HTTP {exc.code}: {err_body[:500]}") from exc
 
 
 def parse_ticket_spec(ticket_path: Path) -> dict[str, Any]:
@@ -340,11 +436,19 @@ def parse_ticket_spec(ticket_path: Path) -> dict[str, Any]:
         data = json.loads(stripped)
         if isinstance(data, dict):
             return data
-    return {
+    spec: dict[str, Any] = {
         "id": ticket_path.stem,
         "instruction": raw,
         "self_check": [],
     }
+    for line in raw.splitlines()[:10]:
+        s = line.strip()
+        if ":" in s:
+            k, v = s.split(":", 1)
+            if k.strip().lower() in ("task_type", "x-task-type") and v.strip():
+                spec["task_type"] = v.strip()
+                break
+    return spec
 
 
 def run_openai_compatible_worker(
@@ -357,12 +461,17 @@ def run_openai_compatible_worker(
     result_path: Path | str | None = None,
     store_root: Path | str | None = None,
     task_id: str | None = None,
+    api_key_env: str | None = None,
+    task_type: str | None = None,
+    use_tools: bool | None = None,
     request_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute a ticket on an OpenAI-compatible endpoint with tool bounds and self-check."""
     t_path = Path(ticket_path).resolve()
     spec = parse_ticket_spec(t_path)
     effective_task_id = task_id or str(spec.get("id") or t_path.stem)
+    effective_task_type = sanitize_task_type(task_type or spec.get("task_type"))
+    effective_use_tools = bool(spec.get("tools", True)) if use_tools is None else bool(use_tools)
 
     store: AmmStore | None = AmmStore(store_root) if store_root is not None else None
     if store is not None and store.task_path(effective_task_id).exists():
@@ -387,10 +496,18 @@ def run_openai_compatible_worker(
         # Reset counter so seeding doesn't consume model's tool call budget
         executor.tool_calls_made = 0
 
-    call_api = request_fn or (lambda url, body: default_chat_completion_call(url, body))
+    call_api = request_fn or (
+        lambda url, body: default_chat_completion_call(
+            url,
+            body,
+            api_key_env=api_key_env,
+            task_type=effective_task_type,
+        )
+    )
 
+    system_prompt = str(spec.get("system_prompt") or WORKER_SYSTEM_PROMPT)
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": WORKER_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": json.dumps(spec, ensure_ascii=False)},
     ]
 
@@ -401,9 +518,10 @@ def run_openai_compatible_worker(
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "tools": WORKER_TOOLS,
-            "stream": False,
+            "stream": True,
         }
+        if effective_use_tools:
+            payload["tools"] = WORKER_TOOLS
         response = call_api(base_url, payload)
         choice = (response.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
@@ -504,6 +622,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--result", required=True, help="Output result file path")
     parser.add_argument("--store-root", default=None, help="Root directory containing .amm/")
     parser.add_argument("--task-id", default=None, help="Task ID for review gate tracking")
+    parser.add_argument("--api-key-env", default=None, help="Environment variable name holding Bearer API key")
+    parser.add_argument("--task-type", default=None, help="Task classification sent via X-Task-Type header")
+    parser.add_argument("--no-tools", action="store_true", help="Disable tool calling for pure text tasks")
     args = parser.parse_args(argv)
 
     try:
@@ -517,6 +638,9 @@ def main(argv: list[str] | None = None) -> int:
             result_path=args.result,
             store_root=args.store_root,
             task_id=args.task_id,
+            api_key_env=args.api_key_env,
+            task_type=args.task_type,
+            use_tools=False if args.no_tools else None,
         )
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("status") == "self_checked" else 2

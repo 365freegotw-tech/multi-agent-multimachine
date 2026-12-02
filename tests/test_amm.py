@@ -22,6 +22,7 @@ from amm.adapters import (
     CodexAdapter,
     GeminiAdapter,
     GrokAdapter,
+    OpenAICompatibleAdapter,
     get_adapter,
 )
 from amm.cli import (
@@ -49,6 +50,8 @@ from amm.openai_worker import (
     BoundedToolExecutor,
     SandboxViolationError,
     ToolLimitExceededError,
+    default_chat_completion_call,
+    parse_ticket_spec,
     run_openai_compatible_worker,
     truncate_output,
 )
@@ -865,6 +868,130 @@ class TestNotifierAndPrivacyScan(unittest.TestCase):
             (root / "LICENSE").write_text(f"Copyright {BRAND_TERM}\n", encoding="utf-8")
             (root / "README.md").write_text(f"By {BRAND_TERM}\n", encoding="utf-8")
             self.assertEqual(scan_directory(root), [])
+
+
+class TestRemoteOpenAIBearerAndTaskType(unittest.TestCase):
+    def test_reject_hardcoded_worker_api_key(self) -> None:
+        bad_yaml = """
+leader: {name: lead, agent: claude}
+workers:
+  - {name: trial, agent: openai-compatible, host: local, base_url: "https://example.com/v1", model: "demo", api_key: "demo-secret"}
+"""
+        with self.assertRaises(ConfigError) as ctx:
+            parse_config(load_raw_config(bad_yaml))
+        self.assertIn("api_key_env", str(ctx.exception))
+
+    def test_api_key_env_dispatch_ping_and_task_type(self) -> None:
+        yaml_text = """
+leader: {name: lead, agent: claude}
+workers:
+  - {name: trial, agent: openai-compatible, host: local, base_url: "https://example.com/v1", model: "demo-model", api_key_env: "DEMO_TRIAL_KEY"}
+failover: []
+"""
+        cfg = parse_config(load_raw_config(yaml_text))
+        worker = cfg.get_worker("trial")
+        self.assertEqual(worker.api_key_env, "DEMO_TRIAL_KEY")
+
+        adapter = OpenAICompatibleAdapter()
+        spec = adapter.build_dispatch_spec(
+            worker=worker,
+            ticket_path="tickets/001.md",
+            workdir="/tmp/w",
+            result_file="/tmp/w/out.md",
+            task_id="001",
+            task_type="summarize",
+        )
+        self.assertIn("--api-key-env", spec.cmd)
+        self.assertIn("DEMO_TRIAL_KEY", spec.cmd)
+        self.assertIn("--task-type", spec.cmd)
+        self.assertIn("summarize", spec.cmd)
+
+        # Missing env var yields a clear ping error
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DEMO_TRIAL_KEY", None)
+            missing_res = adapter.ping(worker)
+            self.assertEqual(missing_res.status, "錯誤")
+            self.assertIn("DEMO_TRIAL_KEY", missing_res.detail)
+
+        # Present env var sends Authorization Bearer and X-Task-Type: other
+        captured_headers: dict[str, str] = {}
+
+        class _FakeResp:
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"choices":[{"message":{"content":"OK"}}]}'
+
+        def fake_urlopen(req: object, timeout: int = 15) -> _FakeResp:
+            captured_headers.clear()
+            for k, v in req.header_items():  # type: ignore[attr-defined]
+                captured_headers[k.lower()] = v
+            return _FakeResp()
+
+        with (
+            mock.patch.dict(os.environ, {"DEMO_TRIAL_KEY": "demo-bearer-token"}),
+            mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            ok_res = adapter.ping(worker)
+            self.assertEqual(ok_res.status, "OK")
+            self.assertEqual(captured_headers.get("authorization"), "Bearer demo-bearer-token")
+            self.assertEqual(captured_headers.get("x-task-type"), "other")
+
+            # Also verify default_chat_completion_call sends Bearer and X-Task-Type
+            resp = default_chat_completion_call(
+                "https://example.com/v1",
+                {"model": "demo-model", "messages": [{"role": "user", "content": "hi"}]},
+                api_key_env="DEMO_TRIAL_KEY",
+                task_type="translate",
+            )
+            self.assertIn("choices", resp)
+            self.assertEqual(captured_headers.get("authorization"), "Bearer demo-bearer-token")
+            self.assertEqual(captured_headers.get("x-task-type"), "translate")
+
+    def test_markdown_ticket_task_type_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "001-extract.md"
+            md.write_text("task_type: extract\n\nPlease extract fields.\n", encoding="utf-8")
+            spec = parse_ticket_spec(md)
+            self.assertEqual(spec.get("task_type"), "extract")
+
+    def test_sse_stream_assembly_content_and_tool_calls(self) -> None:
+        sse_body = (
+            'data: {"choices":[{"delta":{"role":"assistant","content":"你好"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"世界"}}]}\n\n'
+            'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}\n\n'
+            "data: [DONE]\n"
+        ).encode()
+
+        class _FakeSSEResp:
+            def __init__(self) -> None:
+                self.headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return sse_body
+
+        with (
+            mock.patch.dict(os.environ, {"DEMO_TRIAL_KEY": "demo-bearer-token"}),
+            mock.patch("urllib.request.urlopen", return_value=_FakeSSEResp()),
+        ):
+            assembled = default_chat_completion_call(
+                "https://example.com/v1",
+                {"model": "demo-model", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                api_key_env="DEMO_TRIAL_KEY",
+                task_type="summarize",
+            )
+            self.assertEqual(assembled["choices"][0]["message"]["content"], "你好世界")
+            self.assertEqual(assembled["usage"]["total_tokens"], 14)
 
 
 if __name__ == "__main__":

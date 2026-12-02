@@ -16,6 +16,7 @@ from pathlib import Path
 
 from amm.config import WorkerConfig
 from amm.monitor import detect_quota_exhausted
+from amm.openai_worker import resolve_api_key
 from amm.process import ssh_base_cmd
 
 PING_PROMPT = "Reply with OK"
@@ -67,6 +68,7 @@ class BaseAdapter:
         result_file: str,
         store_root: Path | str | None = None,
         task_id: str | None = None,
+        task_type: str | None = None,
     ) -> DispatchSpec:
         exe = self.resolve_executable(worker)
         if worker.args:
@@ -208,9 +210,12 @@ class ClaudeAdapter(BaseAdapter):
         result_file: str,
         store_root: Path | str | None = None,
         task_id: str | None = None,
+        task_type: str | None = None,
     ) -> DispatchSpec:
         if worker.args:
-            return super().build_dispatch_spec(worker, ticket_path, workdir, result_file, store_root, task_id)
+            return super().build_dispatch_spec(
+                worker, ticket_path, workdir, result_file, store_root, task_id, task_type
+            )
         exe = self.resolve_executable(worker)
         cmd = [exe, "-p", "--dangerously-skip-permissions"]
         if worker.model:
@@ -239,9 +244,12 @@ class CodexAdapter(BaseAdapter):
         result_file: str,
         store_root: Path | str | None = None,
         task_id: str | None = None,
+        task_type: str | None = None,
     ) -> DispatchSpec:
         if worker.args:
-            return super().build_dispatch_spec(worker, ticket_path, workdir, result_file, store_root, task_id)
+            return super().build_dispatch_spec(
+                worker, ticket_path, workdir, result_file, store_root, task_id, task_type
+            )
         exe = self.resolve_executable(worker)
         cmd = [
             exe,
@@ -298,9 +306,12 @@ class GeminiAdapter(BaseAdapter):
         result_file: str,
         store_root: Path | str | None = None,
         task_id: str | None = None,
+        task_type: str | None = None,
     ) -> DispatchSpec:
         if worker.args:
-            return super().build_dispatch_spec(worker, ticket_path, workdir, result_file, store_root, task_id)
+            return super().build_dispatch_spec(
+                worker, ticket_path, workdir, result_file, store_root, task_id, task_type
+            )
         exe = self.resolve_executable(worker)
         base = Path(exe).name
         if base == "agy":
@@ -342,9 +353,12 @@ class GrokAdapter(BaseAdapter):
         result_file: str,
         store_root: Path | str | None = None,
         task_id: str | None = None,
+        task_type: str | None = None,
     ) -> DispatchSpec:
         if worker.args:
-            return super().build_dispatch_spec(worker, ticket_path, workdir, result_file, store_root, task_id)
+            return super().build_dispatch_spec(
+                worker, ticket_path, workdir, result_file, store_root, task_id, task_type
+            )
         exe = self.resolve_executable(worker)
         cmd = [exe, "-p", "--dangerously-skip-permissions"]
         if worker.model:
@@ -367,9 +381,12 @@ class OpenAICompatibleAdapter(BaseAdapter):
         result_file: str,
         store_root: Path | str | None = None,
         task_id: str | None = None,
+        task_type: str | None = None,
     ) -> DispatchSpec:
         if worker.command and worker.args:
-            return super().build_dispatch_spec(worker, ticket_path, workdir, result_file, store_root, task_id)
+            return super().build_dispatch_spec(
+                worker, ticket_path, workdir, result_file, store_root, task_id, task_type
+            )
 
         python_exe = worker.command or ("python3" if worker.is_remote else (sys.executable or "python3"))
         base_url = worker.base_url or "http://127.0.0.1:11434/v1"
@@ -397,6 +414,12 @@ class OpenAICompatibleAdapter(BaseAdapter):
             cmd.extend(["--store-root", str(store_root)])
         if task_id is not None:
             cmd.extend(["--task-id", str(task_id)])
+        if worker.api_key_env:
+            cmd.extend(["--api-key-env", worker.api_key_env])
+        if task_type:
+            cmd.extend(["--task-type", task_type])
+        if worker.extra.get("tools") is False:
+            cmd.append("--no-tools")
         return DispatchSpec(cmd=cmd, use_stdin=False, result_file=result_file)
 
     def ping(
@@ -418,10 +441,14 @@ class OpenAICompatibleAdapter(BaseAdapter):
         }
 
         if worker.is_remote:
-            # Probe endpoint from the remote host via curl
+            # Probe endpoint from the remote host via curl (reference env var remotely, never embed secret)
             body_json = json.dumps(payload)
+            auth_clause = ""
+            if worker.api_key_env:
+                auth_clause = f'-H "Authorization: Bearer ${{{worker.api_key_env}}}" '
             remote_cmd = (
                 f"curl -sS -m {int(timeout)} -H 'Content-Type: application/json' "
+                f"-H 'X-Task-Type: other' {auth_clause}"
                 f"-d {shlex.quote(body_json)} {shlex.quote(endpoint)}"
             )
             try:
@@ -445,10 +472,22 @@ class OpenAICompatibleAdapter(BaseAdapter):
                 return PingResult(worker.name, worker.agent, worker.host, "OK", combined[:120])
             return PingResult(worker.name, worker.agent, worker.host, "錯誤", combined[:150] or f"Exit {res.returncode}")
 
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "ai-multimachine/0.1",
+            "X-Task-Type": "other",
+        }
+        try:
+            token = resolve_api_key(api_key_env=worker.api_key_env)
+        except ValueError as exc:
+            return PingResult(worker.name, worker.agent, worker.host, "錯誤", str(exc))
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:

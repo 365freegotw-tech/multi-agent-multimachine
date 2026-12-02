@@ -210,6 +210,7 @@ def dispatch_ticket(
     workdir: Path | str | None = None,
     force: bool = False,
     task_id: str | None = None,
+    task_type: str | None = None,
     alive_fn: Callable[[str, int], bool] = is_pid_alive,
 ) -> RunRecord:
     """Dispatch a ticket to a local or remote worker and record metadata in .amm/runs/<id>.json."""
@@ -256,6 +257,7 @@ def dispatch_ticket(
             result_file=result_file,
             store_root=store.root,
             task_id=effective_task_id,
+            task_type=task_type,
         )
         pid = spawn_local_background(
             cmd=spec.cmd,
@@ -278,6 +280,7 @@ def dispatch_ticket(
             result_file=result_file,
             store_root=None,
             task_id=effective_task_id,
+            task_type=task_type,
         )
         pid = spawn_remote_background(
             ssh_target=worker.ssh_target,
@@ -411,6 +414,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Force dispatch even if the target worker already has a running job",
     )
     p_dispatch.add_argument("--task-id", default=None, help="Task ID for local-LLM review gate")
+    p_dispatch.add_argument(
+        "--task-type",
+        default=None,
+        help="Task type sent via X-Task-Type header for OpenAI-compatible workers (e.g. summarize, translate, extract, code-small, other)",
+    )
 
     # 4. amm wait
     p_wait = sub.add_parser("wait", help="Wait for a run's PID to finish (local or remote, no pgrep -f)")
@@ -496,6 +504,7 @@ def main(argv: list[str] | None = None) -> int:
                 workdir=args.workdir,
                 force=args.force,
                 task_id=args.task_id,
+                task_type=args.task_type,
             )
             print(
                 f"Dispatched {rec.run_id}: worker={rec.worker} host={rec.host} "

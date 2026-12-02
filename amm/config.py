@@ -38,6 +38,7 @@ class WorkerConfig:
     host: str = "local"
     base_url: str | None = None
     model: str | None = None
+    api_key_env: str | None = None
     command: str | None = None
     args: list[str] | None = None
     workdir: str | None = None
@@ -247,12 +248,18 @@ def parse_config(raw: dict[str, Any]) -> AmmConfig:
         if w_name in workers:
             raise ConfigError(f"Duplicate worker name: '{w_name}'")
 
+        if "api_key" in item or "token" in item:
+            raise ConfigError(
+                f"Worker '{w_name}' API key must be read from environment variable (api_key_env), not stored in config"
+            )
+
         known_keys = {
             "name",
             "agent",
             "host",
             "base_url",
             "model",
+            "api_key_env",
             "command",
             "args",
             "workdir",
@@ -264,12 +271,20 @@ def parse_config(raw: dict[str, Any]) -> AmmConfig:
         if args_val is not None and not isinstance(args_val, list):
             raise ConfigError(f"Worker '{w_name}' args must be a list of strings")
 
+        api_key_env_raw = item.get("api_key_env")
+        api_key_env: str | None = None
+        if api_key_env_raw is not None:
+            if not isinstance(api_key_env_raw, str) or not api_key_env_raw.strip():
+                raise ConfigError(f"Worker '{w_name}' api_key_env must be a non-empty environment variable name")
+            api_key_env = api_key_env_raw.strip()
+
         workers[w_name] = WorkerConfig(
             name=w_name,
             agent=w_agent,
             host=str(item.get("host", "local")).strip() or "local",
             base_url=item.get("base_url"),
             model=item.get("model"),
+            api_key_env=api_key_env,
             command=item.get("command"),
             args=[str(a) for a in args_val] if args_val is not None else None,
             workdir=item.get("workdir"),
