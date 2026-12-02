@@ -959,6 +959,40 @@ failover: []
             spec = parse_ticket_spec(md)
             self.assertEqual(spec.get("task_type"), "extract")
 
+    def test_sse_stream_assembly_content_and_tool_calls(self) -> None:
+        sse_body = (
+            'data: {"choices":[{"delta":{"role":"assistant","content":"你好"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"世界"}}]}\n\n'
+            'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}\n\n'
+            "data: [DONE]\n"
+        ).encode()
+
+        class _FakeSSEResp:
+            def __init__(self) -> None:
+                self.headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return sse_body
+
+        with (
+            mock.patch.dict(os.environ, {"DEMO_TRIAL_KEY": "demo-bearer-token"}),
+            mock.patch("urllib.request.urlopen", return_value=_FakeSSEResp()),
+        ):
+            assembled = default_chat_completion_call(
+                "https://example.com/v1",
+                {"model": "demo-model", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                api_key_env="DEMO_TRIAL_KEY",
+                task_type="summarize",
+            )
+            self.assertEqual(assembled["choices"][0]["message"]["content"], "你好世界")
+            self.assertEqual(assembled["usage"]["total_tokens"], 14)
+
 
 if __name__ == "__main__":
     unittest.main()

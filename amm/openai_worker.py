@@ -329,6 +329,59 @@ def sanitize_task_type(task_type: str | None) -> str | None:
     return cleaned[:64] if cleaned else None
 
 
+def _assemble_sse_chat_completion(lines: list[str]) -> dict[str, Any]:
+    """Assemble OpenAI-compatible SSE stream lines into a standard chat.completion dict."""
+    role = "assistant"
+    content_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    usage: dict[str, Any] | None = None
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        if delta.get("role"):
+            role = str(delta["role"])
+        if delta.get("content"):
+            content_parts.append(str(delta["content"]))
+        for tc_delta in delta.get("tool_calls") or []:
+            idx = int(tc_delta.get("index", 0))
+            entry = tool_calls_by_idx.setdefault(
+                idx,
+                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if tc_delta.get("id"):
+                entry["id"] = str(tc_delta["id"])
+            if tc_delta.get("type"):
+                entry["type"] = str(tc_delta["type"])
+            fn_delta = tc_delta.get("function") or {}
+            if fn_delta.get("name"):
+                entry["function"]["name"] += str(fn_delta["name"])
+            if fn_delta.get("arguments"):
+                entry["function"]["arguments"] += str(fn_delta["arguments"])
+
+    msg: dict[str, Any] = {"role": role, "content": "".join(content_parts)}
+    if tool_calls_by_idx:
+        msg["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+    result: dict[str, Any] = {"choices": [{"message": msg}]}
+    if usage is not None:
+        result["usage"] = usage
+    return result
+
+
 def default_chat_completion_call(
     base_url: str,
     payload: dict[str, Any],
@@ -337,7 +390,7 @@ def default_chat_completion_call(
     task_type: str | None = None,
     timeout: int = 120,
 ) -> dict[str, Any]:
-    """POST to {base_url}/chat/completions using standard library urllib."""
+    """POST to {base_url}/chat/completions using standard library urllib (supports JSON and SSE)."""
     endpoint = base_url.rstrip("/")
     if not endpoint.endswith("/chat/completions"):
         endpoint = f"{endpoint}/chat/completions"
@@ -361,7 +414,15 @@ def default_chat_completion_call(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            content_type = ""
+            if hasattr(resp, "headers") and resp.headers is not None:
+                content_type = str(resp.headers.get("Content-Type", "")).lower()
+            raw_text = resp.read().decode("utf-8", errors="replace")
+            if "text/event-stream" in content_type or (
+                payload.get("stream") is True and raw_text.lstrip().startswith("data:")
+            ):
+                return _assemble_sse_chat_completion(raw_text.splitlines())
+            return json.loads(raw_text)
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
         raise RuntimeError(f"HTTP {exc.code}: {err_body[:500]}") from exc
@@ -457,7 +518,7 @@ def run_openai_compatible_worker(
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "stream": False,
+            "stream": True,
         }
         if effective_use_tools:
             payload["tools"] = WORKER_TOOLS
